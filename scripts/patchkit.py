@@ -1324,7 +1324,8 @@ def cmd_pq(args: argparse.Namespace) -> int:
             print(f"{branch} at {tip[:12]} checked out in {worktree}")
             print(f"Edit and commit there (one commit per change), then: patchkit.py pq export {name}")
         else:
-            with _file_lock(root / "patches" / f".{name}.pq.lock"):
+            (root / "build").mkdir(exist_ok=True)
+            with _file_lock(root / "build" / f"pq-{name}.lock"):
                 was_series = patchseries.is_series(comp)
                 entries = patchqueue.export(comp, repo, args.base, args.branch, root, convert=args.convert)
                 # Keep the manifest's key order: "series" takes the place of "patch".
