@@ -1,5 +1,13 @@
 # Agent guide
 
+> **This checkout is a working fork, not a clone of upstream.**
+> Read [`local/AGENTS.md`](local/AGENTS.md) before running any git command.
+> `main` here is intentionally **ahead of** `lucannez64/darling-lol`, so
+> `gh repo sync`, `git reset --hard <upstream>` and rebasing `main` onto upstream
+> would **delete commits**. Build and install only from `main`; experiment
+> branches hold no builds. Everything in `local/` is ours and is never proposed
+> upstream.
+
 This is the canonical entrypoint for automated agents (Codex, opencode, Claude
 Code, Gemini CLI, GitHub Copilot and similar). Read it before changing code.
 It is deliberately an index: the documents it names own the details.
