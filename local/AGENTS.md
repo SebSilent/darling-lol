@@ -81,9 +81,24 @@ Upstream's `AGENTS.md` and `CONTRIBUTING.md` still apply to anything we propose
 back: compatibility scope only, no DRM, anti-cheat, authentication or telemetry
 circumvention, no Riot files, DCO sign-off on every commit.
 
+## The `vanguard` branch
+
+A staging branch that feeds `main`. Findings, experiments and work-in-progress
+land there first, get merged into `main` (the build), and only then do we decide
+what is worth a pull request upstream. It is not a build source: install from
+`main`, never from `vanguard`.
+
 ## Contents of this directory
 
 - `launch-lol.sh` — desktop launcher. Boots a fresh runtime inside a transient
   user scope with `MemorySwapMax=0`, sets region, locale, the idle-stop interval
   and in-game client behaviour, then calls upstream's `scripts/run.sh`. It
   patches nothing. Both `.desktop` entries point at this path.
+- `VANGUARD.md` — everything established about Riot's macOS anti-cheat (`mvg`):
+  its capabilities, what it does not inspect, the actual penalty payload, the
+  confirmed environment gaps, and **the false lead** (OpenSSL/GLib/libffi strings
+  mistaken for detection probes) so it is not re-chased.
+- `archive/` — `git format-patch` of commits dropped by a `reset --hard`. They
+  target `patches/xnu.patch` and `patches/darling.patch`, which no longer exist
+  since upstream split the large patches into per-PR series, so re-applying means
+  re-landing the hunks into the right series file and resplicing, not cherry-pick.

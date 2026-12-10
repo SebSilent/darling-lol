@@ -1,0 +1,247 @@
+From abda009bec71cd4519f0c9b6272d46f12576cc28 Mon Sep 17 00:00:00 2001
+From: darling-lol-port <port@localhost>
+Date: Wed, 9 Dec 2026 01:49:24 -0300
+Subject: [PATCH] perf(indium): save the pipeline cache every 30 s, not every
+ 250 ms
+
+notePipelineCreated() called savePipelineCache() whenever 8 pipelines had been
+created or 250 ms had elapsed. savePipelineCache() rewrites the entire cache to a
+new temporary file and renames it over the old one, from the thread that created
+the pipeline. Once the cache reaches 24 MB that is a synchronous multi-megabyte
+write up to four times a second during a match.
+
+Inside the prefix overlay on btrfs each rewrite allocates fresh extents and
+orphans the previous file, which measured as ~19 MB/s of bursty writes with the
+NVMe busy only 0.2% of wall time, and psi_io full at 8-9%: the stalls were
+filesystem copy-on-write and zstd compression, not the device.
+
+Save at most every 30 s, or once 512 pipelines have accumulated. A crash now
+costs at most 30 s of recompiled pipelines. Verified in the built dylib: the
+250000000 immediate is gone and the compare is strength-reduced to
+(x >> 10) >= 29296875, which is 30000000000 / 1024.
+---
+ launch-lol.sh                     | 73 +++++++++++++++++++++++++++++++
+ patches/metal--deps--indium.patch | 36 +++++++++------
+ 2 files changed, 95 insertions(+), 14 deletions(-)
+ create mode 100755 launch-lol.sh
+
+diff --git a/launch-lol.sh b/launch-lol.sh
+new file mode 100755
+index 0000000..d8aa791
+--- /dev/null
++++ b/launch-lol.sh
+@@ -0,0 +1,73 @@
++#!/usr/bin/env bash
++# Launch League of Legends (Darling) from a desktop icon, without a terminal.
++#
++# This script only launches the game. It never enables or disables system swap
++# and changes no persistent system setting - the swapoff/swapon toggle is yours
++# to run by hand. The one thing it does set is a limit on the game's own
++# transient cgroup, which disappears with the game.
++#
++# Log: ~/.local/share/darling-lol/launch.log
++set -uo pipefail
++
++ROOT=/home/silent/Projects/LOL
++DARLING=/usr/local/bin/darling
++PREFIX="$HOME/.darling"
++LOGDIR="$HOME/.local/share/darling-lol"
++LOG="$LOGDIR/launch.log"
++
++mkdir -p "$LOGDIR"
++exec >>"$LOG" 2>&1
++echo "=== launch $(date '+%F %T') ==="
++
++# Boot a clean runtime. darlingserver and mldr are long-lived and they are what
++# spawn the game, so a runtime left over from an earlier launch is stopped here
++# and the game starts from a fresh boot.
++cd "$ROOT" || exit 1
++if pgrep -x darlingserver >/dev/null 2>&1; then
++	echo "stopping an existing runtime"
++	"$DARLING" shutdown >/dev/null 2>&1
++	for _ in 1 2 3 4 5 6 7 8 9 10; do
++		pgrep -x darlingserver >/dev/null 2>&1 || break
++		sleep 1
++	done
++	if pgrep -x darlingserver >/dev/null 2>&1; then
++		pkill -9 -x darlingserver 2>/dev/null
++		sleep 2
++	fi
++fi
++# A server stopped above can leave a stale marker that makes `darling shell` fail.
++rm -f "$PREFIX/.init.pid"
++
++# The guest's /tmp is <prefix>/private/tmp, and Indium reads its tuning files
++# there when the Metal device is created - so they must exist before launch.
++guest_tmp="$PREFIX/private/tmp"
++mkdir -p "$guest_tmp"
++# NVIDIA timeline waits can wake late after GPU completion; Indium polls for this
++# many microseconds before blocking (vendor default 2000, capped at 10000).
++echo 10000 >"$guest_tmp/metal-wait-spin-us" 2>/dev/null ||
++	echo "warning: could not write metal-wait-spin-us"
++# Opt-in instrumentation: LOL_MEASURE=1 records per-frame worker and present
++# timestamps to metal-frame-intervals.csv and metal-present-intervals*.csv.
++if [ "${LOL_MEASURE:-0}" = 1 ]; then
++	: >"$guest_tmp/metal-frame-interval-capture"
++	echo "measurement enabled for this match"
++fi
++
++# The game runs in a transient systemd user scope with MemorySwapMax=0, so the
++# kernel cannot evict its pages to zram. systemd destroys the scope when the game
++# exits, crashes or is killed, so there is no system state left to undo - which is
++# why this is a scope property and not a swapoff/swapon pair.
++#
++# RCLOL_CLIENT_IN_GAME_TRICKS reads closeLeagueClientDuringGame from the installed
++# client's LCULocalPreferences.yaml - yours is true - so the client UI closes for
++# the match and reopens afterwards.
++exec systemd-run --user --scope --quiet \
++	--property=MemorySwapMax=0 \
++	--property=Description="League of Legends (Darling)" \
++	-- env \
++	DISPLAY="${DISPLAY:-:0}" \
++	RCLOL_REGION=LAS \
++	RCLOL_LOCALE=en_US \
++	RCLOL_STOP_AFTER_CLIENT_SECONDS=900 \
++	RCLOL_CLIENT_IN_GAME_TRICKS=1 \
++	sh scripts/run.sh
+diff --git a/patches/metal--deps--indium.patch b/patches/metal--deps--indium.patch
+index 2a5e981..f7e558f 100644
+--- a/patches/metal--deps--indium.patch
++++ b/patches/metal--deps--indium.patch
+@@ -3230,7 +3230,7 @@ index 5f62ad0..a2906f3 100644
+  	DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, _pso->layout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
+  };
+ diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+-index 322e186..1817510 100644
++index 322e186..c72c5ac 100644
+ --- a/src/indium/device.cpp
+ +++ b/src/indium/device.cpp
+ @@ -1,4 +1,11 @@
+@@ -3640,7 +3640,7 @@ index 322e186..1817510 100644
+  
+  	for (const auto& index: queueFamilyIndices) {
+  		VkQueue queue;
+-@@ -294,9 +608,441 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
++@@ -294,9 +608,449 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+  			abort();
+  		}
+  	}
+@@ -4029,7 +4029,15 @@ index 322e186..1817510 100644
+ +	uint32_t pending = _pipelineCacheUnsaved.fetch_add(1, std::memory_order_relaxed) + 1;
+ +	uint64_t now = monotonicNs();
+ +	uint64_t last = _pipelineCacheLastSaveNs.load(std::memory_order_relaxed);
+-+	if (pending >= 8 || last == 0 || (now > last && (now - last) >= 250000000ULL)) {
+++	// darling-lol: savePipelineCache() rewrites the entire cache file (24 MB once the game
+++	// has been played a while) from whichever thread created the pipeline, so a 250 ms
+++	// interval turns ordinary pipeline churn into a synchronous multi-megabyte write four
+++	// times a second. Inside the prefix overlay on a copy-on-write filesystem each rewrite
+++	// allocates fresh extents and orphans the previous file, which measured as ~19 MB/s of
+++	// bursty writes and multi-second stalls in match. Save at most every 30 s, or once a
+++	// large batch of pipelines has accumulated; a crash then costs at most 30 s of
+++	// recompiled pipelines, which the next launch rebuilds.
+++	if (pending >= 512 || last == 0 || (now > last && (now - last) >= 30000000000ULL)) {
+ +		savePipelineCache();
+ +	}
+ +}
+@@ -4082,7 +4090,7 @@ index 322e186..1817510 100644
+  	if (_oneshotCommandPool) {
+  		DynamicVK::vkDestroyCommandPool(_device, _oneshotCommandPool, nullptr);
+  	}
+-@@ -308,6 +1054,23 @@ std::string Indium::PrivateDevice::name() const {
++@@ -308,6 +1062,23 @@ std::string Indium::PrivateDevice::name() const {
+  	return _properties.deviceName;
+  };
+  
+@@ -4106,7 +4114,7 @@ index 322e186..1817510 100644
+  std::shared_ptr<Indium::CommandQueue> Indium::PrivateDevice::newCommandQueue() {
+  	return std::make_shared<PrivateCommandQueue>(shared_from_this());
+  };
+-@@ -317,9 +1080,9 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPip
++@@ -317,9 +1088,9 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPip
+  };
+  
+  std::shared_ptr<Indium::ComputePipelineState> Indium::PrivateDevice::newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) {
+@@ -4119,7 +4127,7 @@ index 322e186..1817510 100644
+  	return std::make_shared<PrivateComputePipelineState>(shared_from_this(), descriptor);
+  };
+  
+-@@ -336,10 +1099,57 @@ std::shared_ptr<Indium::Buffer> Indium::PrivateDevice::newBuffer(const void* poi
++@@ -336,10 +1107,57 @@ std::shared_ptr<Indium::Buffer> Indium::PrivateDevice::newBuffer(const void* poi
+  };
+  
+  std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length) {
+@@ -4181,7 +4189,7 @@ index 322e186..1817510 100644
+  	PrivateLibrary::FunctionInfoMap funcInfoMap;
+  
+  	for (const auto& [name, info]: outputInfo.functionInfos) {
+-@@ -357,12 +1167,43 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
++@@ -357,12 +1175,43 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
+  				break;
+  		}
+  
+@@ -4227,7 +4235,7 @@ index 322e186..1817510 100644
+  	return lib;
+  };
+  
+-@@ -382,6 +1223,19 @@ std::shared_ptr<Indium::Device> Indium::createSystemDefaultDevice() {
++@@ -382,6 +1231,19 @@ std::shared_ptr<Indium::Device> Indium::createSystemDefaultDevice() {
+  	return globalDeviceList.empty() ? nullptr : globalDeviceList.front();
+  };
+  
+@@ -4247,7 +4255,7 @@ index 322e186..1817510 100644
+  void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+  	// this is held for the entire duration of the poll so we can
+  	// ensure we're the only one polling, which allows us to avoid
+-@@ -393,9 +1247,35 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
++@@ -393,9 +1255,35 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+  	const std::vector<VkSemaphore> semaphores = _eventLoopSemaphores;
+  	const std::vector<uint64_t> values = _eventLoopWaitValues;
+  	const std::vector<std::function<void()>> callbacks = _eventLoopCallbacks;
+@@ -4283,7 +4291,7 @@ index 322e186..1817510 100644
+  	VkSemaphoreWaitInfo info {};
+  	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+  	info.semaphoreCount = semaphores.size();
+-@@ -403,7 +1283,19 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
++@@ -403,7 +1291,19 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+  	info.pValues = values.data();
+  	info.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
+  
+@@ -4304,7 +4312,7 @@ index 322e186..1817510 100644
+  
+  	if (result == VK_TIMEOUT) {
+  		// timed out with no semaphores ready
+-@@ -474,15 +1366,171 @@ void Indium::PrivateDevice::waitForSemaphore(VkSemaphore semaphore, uint64_t tar
++@@ -474,15 +1374,171 @@ void Indium::PrivateDevice::waitForSemaphore(VkSemaphore semaphore, uint64_t tar
+  		_eventLoopSemaphores.push_back(semaphore);
+  		_eventLoopWaitValues.push_back(targetValue);
+  		_eventLoopCallbacks.push_back(callback);
+@@ -4479,7 +4487,7 @@ index 322e186..1817510 100644
+  	VkSemaphoreTypeCreateInfo typeInfo {};
+  	typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+  	typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+-@@ -505,7 +1553,16 @@ Indium::TimelineSemaphore Indium::PrivateDevice::getTimelineSemaphore() {
++@@ -505,7 +1561,16 @@ Indium::TimelineSemaphore Indium::PrivateDevice::getTimelineSemaphore() {
+  };
+  
+  void Indium::PrivateDevice::putTimelineSemaphore(const TimelineSemaphore& semaphore) {
+@@ -4497,7 +4505,7 @@ index 322e186..1817510 100644
+  };
+  
+  std::shared_ptr<Indium::TimelineSemaphore> Indium::PrivateDevice::getWrappedTimelineSemaphore() {
+-@@ -541,8 +1598,249 @@ Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(bool exportabl
++@@ -541,8 +1606,249 @@ Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(bool exportabl
+  	return BinarySemaphore { shared_from_this(), semaphore };
+  };
+  
+@@ -4748,7 +4756,7 @@ index 322e186..1817510 100644
+  };
+  
+  std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinarySemaphore(bool exportable) {
+-@@ -551,3 +1849,171 @@ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinary
++@@ -551,3 +1857,171 @@ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinary
+  		delete ptr;
+  	});
+  };
+-- 
+2.56.1
+

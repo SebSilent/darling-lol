@@ -1,0 +1,355 @@
+From 953ae6f5646844be5b2d03cb73f36885f6ef8b79 Mon Sep 17 00:00:00 2001
+From: darling-lol-port <port@localhost>
+Date: Mon, 7 Dec 2026 22:42:33 -0300
+Subject: [PATCH] feat(compat): answer vm.swapusage, net.hadess.PowerProfiles
+ and a Mac hostname
+
+Riot's mvg.framework reads only five sysctls, and three of them were missing or
+host-derived here: net.hadess.PowerProfiles (absent entirely), kern.hostname
+(the Linux box's name) and vm.swapusage (absent).
+
+- sysctl_vm.c adds vm.swapusage with xnu's real 32-byte xsw_usage layout
+  (total, avail, used, pagesize, encrypted), sized from /proc/meminfo.
+- sysctl_net.c adds the net.hadess node and PowerProfiles, masked from
+  RCLOL_HADESS_POWER_PROFILES.
+- sysctl_kern.c prefers RCLOL_HOSTNAME in handle_hostname, which also covers
+  gethostname(3) and uname -n.
+- tools/system.prop gains compat.hostname and compat.power_profiles, wired
+  through tools/run-riot-client.sh, and docs/SETUP.md describes both.
+
+Respliced into patches/xnu.patch (round-trip verified against fa29287aa2f0);
+patchkit verify passes 33 patches with no manifest drift.
+---
+ docs/SETUP.md            |   8 ++
+ patches/xnu.patch        | 183 +++++++++++++++++++++++++++++++++++++--
+ tools/run-riot-client.sh |  15 ++++
+ tools/system.prop        |   8 ++
+ upstream/manifest.json   |   2 +-
+ 5 files changed, 209 insertions(+), 7 deletions(-)
+
+diff --git a/docs/SETUP.md b/docs/SETUP.md
+index 76e9f5b..886ff92 100644
+--- a/docs/SETUP.md
++++ b/docs/SETUP.md
+@@ -46,6 +46,14 @@ the default to `compat` once; after that, `profile=host` in
+ file takes precedence over `tools/system.prop` and is preserved by updates. An
+ explicit `RCLOL_PLATFORM_PROFILE` environment variable overrides the file.
+ 
++Two further compat keys control values a Mac answers and Linux does not have:
++`compat.hostname` (exported as `RCLOL_HOSTNAME`, reported by `kern.hostname`,
++`gethostname(3)` and `uname -n`; empty keeps the host's name) and
++`compat.power_profiles` (`RCLOL_HADESS_POWER_PROFILES`, the
++`net.hadess.PowerProfiles` capability mask; 5 is what a MacBookPro16,1 reports
++and one of the few sysctls `mvg.framework` reads). Both apply on the next
++launch, with the game and clients closed.
++
+ Provisioning and compat mode are separate steps: provisioning saves your prefix's
+ serial and UUID, while compat selects the CPU, GPU and memory presentation.
+ Apply these changes with the game and clients closed, then relaunch through
+diff --git a/patches/xnu.patch b/patches/xnu.patch
+index 83b2277..7664bcb 100644
+--- a/patches/xnu.patch
++++ b/patches/xnu.patch
+@@ -4733,7 +4733,7 @@ index f273989..c4fbb42 100644
+ +	return hw_out("Mac", sizeof("Mac"), old, oldlen);
+ +}
+ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+-index bd9cdc2a..ed0a52a5 100644
++index bd9cdc2..16158b1 100644
+ --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+ +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+ @@ -13,6 +13,7 @@
+@@ -4818,7 +4818,24 @@ index bd9cdc2a..ed0a52a5 100644
+  
+  		// we don't want the microseconds to be constantly jumping around
+  		// (that actually causes an infinite loop in `_mach_boottime_usec` in libc)
+-@@ -342,3 +364,40 @@ static sysctl_handler(handle_osrevision) {
++@@ -211,9 +233,14 @@ struct linux_utsname* need_uname(void)
++ sysctl_handler(handle_hostname)
++ {
++ 	int rv = 0;
++-	
+++	/* darling-lol: a Mac's hostname is user-set and never the Linux box's; when the
+++	 * launcher exports RCLOL_HOSTNAME (from the hardware profile) report that instead
+++	 * of the host nodename. gethostname(3) reads the same value. */
+++	extern char* getenv(const char*);
+++	const char* override = getenv("RCLOL_HOSTNAME");
+++
++ 	need_uname();
++-	copyout_string(lu.nodename, (char*) old, oldlen);
+++	copyout_string((override && override[0]) ? override : lu.nodename, (char*) old, oldlen);
++ 	
++ 	if (_new && newlen > 0)
++ 	{
++@@ -342,3 +369,40 @@ static sysctl_handler(handle_osrevision) {
+  	*oldlen = sizeof(*ovalue);
+  	return 0;
+  }
+@@ -6187,10 +6204,14 @@ index 4319355..0b76800 100644
+ +	return frequency ? copyout_quad(frequency, old, oldlen) : -ENOENT;
+ +}
+ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
+-index 8fabdda..c472a3f 100644
++index 8fabdda..0a42eb0 100644
+ --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
+ +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
+-@@ -22,6 +22,7 @@ static sysctl_handler(handle_route);
++@@ -19,9 +19,11 @@ extern char* strncpy(char* destination, const char* source, size_t length);
++ extern size_t strlcpy(char* destination, const char* source, size_t size);
++ 
++ static sysctl_handler(handle_route);
+++static sysctl_handler(handle_hadess_powerprofiles);
+  static int do_iflist(void* old, unsigned long* oldlen);
+  
+  #define LINUX_SIOCGIFCONF 0x8912
+@@ -6198,7 +6219,7 @@ index 8fabdda..c472a3f 100644
+  #define LINUX_SIOCGIFHWADDR 0x8927
+  #define LINUX_SIOCGIFBRDADDR 0x8919
+  #define LINUX_SIOCGIFNETMASK 0x891b
+-@@ -29,6 +30,13 @@ static int do_iflist(void* old, unsigned long* oldlen);
++@@ -29,6 +31,13 @@ static int do_iflist(void* old, unsigned long* oldlen);
+  
+  #define MAC_LENGTH 6
+  
+@@ -6212,7 +6233,35 @@ index 8fabdda..c472a3f 100644
+  struct linux_sockaddr {
+  	unsigned short sa_family;
+  	char sa_data[14];
+-@@ -137,18 +145,37 @@ static int do_iflist(void* old, unsigned long* oldlen) {
++@@ -75,16 +84,27 @@ struct linux_ifconf {
++ 
++ enum {
++ 	_NET_ROUTE = 17,
+++	/* darling-lol: XNU allocates these OIDs (OID_AUTO), so the numbers only have to be
+++	 * unique inside this table. net.hadess.PowerProfiles is one of the few sysctls
+++	 * Riot's mvg.framework actually reads, and a missing node is a one-call tell. */
+++	_NET_HADESS = 1000,
+++	_NET_HADESS_POWERPROFILES,
++ };
++ 
++ enum {
++ 	_NET_RT_IFLIST = 3,
++ };
++ 
+++const struct known_sysctl sysctls_net_hadess[] = {
+++	{ .oid = _NET_HADESS_POWERPROFILES, .type = CTLTYPE_INT, .exttype = "I", .name = "PowerProfiles", .handler = handle_hadess_powerprofiles },
+++	{ .oid = -1 },
+++};
+++
++ const struct known_sysctl sysctls_net[] = {
++ 	// technically a CTLTYPE_NODE in XNU, but for us that means that it has children and isn't a variable in and of itself.
++ 	// the actual value doesn't really matter as long as it's not CTLTYPE_NODE
++ 	{ .oid = _NET_ROUTE, .type = CTLTYPE_OPAQUE, .exttype = "", .name = "route", .handler = handle_route },
+++	{ .oid = _NET_HADESS, .type = CTLTYPE_NODE, .exttype = "", .name = "hadess", .subctls = sysctls_net_hadess },
++ 	{ .oid = -1 },
++ };
++ 
++@@ -137,18 +157,37 @@ static int do_iflist(void* old, unsigned long* oldlen) {
+  			dl->sdl_len = sizeof(struct sockaddr_dl) + additional_sockaddr_len;
+  			dl->sdl_family = AF_LINK;
+  			dl->sdl_index = ifm->ifm_index;
+@@ -6252,6 +6301,39 @@ index 8fabdda..c472a3f 100644
+  
+  			old_ptr += ifm_length;
+  		}
++@@ -221,3 +260,32 @@ static sysctl_handler(handle_route) {
++ out:
++ 	return status;
++ }
+++
+++/* darling-lol: net.hadess.PowerProfiles, the power-profile capability mask the kernel
+++ * reports (bit 0 LowPowerCapable, bit 2 HighPowerCapable). A MacBookPro16,1 supports
+++ * both, so 5 is the value a real machine of this model reports; RCLOL_HADESS_POWER_PROFILES
+++ * overrides it for a host or a measured Mac that differs. */
+++static sysctl_handler(handle_hadess_powerprofiles) {
+++	extern char* getenv(const char*);
+++	const char* value = getenv("RCLOL_HADESS_POWER_PROFILES");
+++	int profiles = 5;
+++
+++	if (value && *value) {
+++		int parsed = 0, digits = 0;
+++		for (; *value >= '0' && *value <= '9'; ++value) {
+++			parsed = parsed * 10 + (*value - '0');
+++			++digits;
+++		}
+++		if (digits) {
+++			profiles = parsed;
+++		}
+++	}
+++
+++	if (old && oldlen && *oldlen >= sizeof(int)) {
+++		*(int*) old = profiles;
+++	}
+++	if (oldlen) {
+++		*oldlen = sizeof(int);
+++	}
+++	return 0;
+++}
+ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c
+ index 5a49882..5dc5fa7 100644
+ --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c
+@@ -15662,3 +15744,92 @@ index 12f30c57..6e8e92bf 100644
+ +void __darling_maxprot_after_fork(void);
+ +
+  #endif // LINUX_MMAN_H
++diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
++index fbd3263..5afe1fb 100644
++--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
+++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
++@@ -16,14 +16,19 @@ enum {
++ 	// the OID for this sysctl is OID_AUTO, so we can assign anything to it
++ 	_VM_PAGE_PURGEABLE_COUNT = 1000,
++ 	_VM_PAGE_PAGEABLE_INTERNAL_COUNT,
+++	_VM_SWAPUSAGE,
++ };
++ 
++ static sysctl_handler(handle_page_purgeable_count);
++ static sysctl_handler(handle_page_pageable_internal_count);
+++static sysctl_handler(handle_swapusage);
++ 
++ const struct known_sysctl sysctls_vm[] = {
++ 	{ .oid = _VM_PAGE_PURGEABLE_COUNT, .type = CTLTYPE_INT, .exttype = "I", .name = "page_purgeable_count", .handler = handle_page_purgeable_count },
++ 	{ .oid = _VM_PAGE_PAGEABLE_INTERNAL_COUNT, .type = CTLTYPE_INT, .exttype = "IU", .name = "page_pageable_internal_count", .handler = handle_page_pageable_internal_count },
+++	// darling-lol: macOS always answers vm.swapusage; without it a client can tell this
+++	// is not XNU from one sysctl call.
+++	{ .oid = _VM_SWAPUSAGE, .type = CTLTYPE_STRUCT, .exttype = "S,xsw_usage", .name = "swapusage", .handler = handle_swapusage },
++ 	{ .oid = -1 },
++ };
++ 
++@@ -36,6 +41,8 @@ struct meminfo {
++ 	uint64_t cached;
++ 	uint64_t slab_reclaimable;
++ 	uint64_t shmem;
+++	uint64_t swap_total;
+++	uint64_t swap_free;
++ };
++ 
++ static const char* find_first_not(const char* haystack, char needle) {
++@@ -92,6 +99,8 @@ static int read_meminfo(struct meminfo* out_info) {
++ 			else PARSE("Cached:", cached)
++ 			else PARSE("SReclaimable:", slab_reclaimable)
++ 			else PARSE("Shmem:", shmem)
+++			else PARSE("SwapTotal:", swap_total)
+++			else PARSE("SwapFree:", swap_free)
++ 			;
++ 
++ 		#undef PARSE
++@@ -143,3 +152,46 @@ static sysctl_handler(handle_page_pageable_internal_count) {
++ 
++ 	return 0;
++ };
+++
+++/* darling-lol: XNU's vm.swapusage. The layout is duct-tape/xnu/bsd/sys/sysctl.h's
+++ * struct xsw_usage (32 bytes: total, avail, used, pagesize, encrypted), and macOS
+++ * always answers the node, so a missing one is a single-sysctl tell. */
+++struct xnu_xsw_usage {
+++	uint64_t xsu_total;
+++	uint64_t xsu_avail;
+++	uint64_t xsu_used;
+++	uint32_t xsu_pagesize;
+++	int xsu_encrypted;
+++};
+++
+++static sysctl_handler(handle_swapusage) {
+++	struct meminfo meminfo;
+++	struct xnu_xsw_usage usage;
+++
+++	usage.xsu_total = 0;
+++	usage.xsu_avail = 0;
+++	usage.xsu_used = 0;
+++	usage.xsu_pagesize = 4096;
+++	/* FileVault is on by default on a modern Mac, so its swap reads encrypted. */
+++	usage.xsu_encrypted = 1;
+++
+++	if (read_meminfo(&meminfo) == 0) {
+++		usage.xsu_total = meminfo.swap_total * 1024;
+++		usage.xsu_avail = meminfo.swap_free * 1024;
+++		usage.xsu_used = usage.xsu_total - usage.xsu_avail;
+++	}
+++
+++	if (old && oldlen && *oldlen >= sizeof(struct xnu_xsw_usage)) {
+++		struct xnu_xsw_usage* out = (struct xnu_xsw_usage*) old;
+++		out->xsu_total = usage.xsu_total;
+++		out->xsu_avail = usage.xsu_avail;
+++		out->xsu_used = usage.xsu_used;
+++		out->xsu_pagesize = usage.xsu_pagesize;
+++		out->xsu_encrypted = usage.xsu_encrypted;
+++	}
+++	if (oldlen) {
+++		*oldlen = sizeof(usage);
+++	}
+++
+++	return 0;
+++};
+diff --git a/tools/run-riot-client.sh b/tools/run-riot-client.sh
+index 35f2e6e..51b8c8c 100755
+--- a/tools/run-riot-client.sh
++++ b/tools/run-riot-client.sh
+@@ -29,6 +29,8 @@ compat_cpu_brand=
+ compat_gpu_name=
+ compat_gpu_vram=
+ compat_memory_bytes=
++compat_hostname=
++compat_power_profiles=
+ if [ -r "$system_prop" ]; then
+  while IFS='=' read -r key value; do
+   case "$key" in
+@@ -41,6 +43,8 @@ if [ -r "$system_prop" ]; then
+    compat.gpu.name) compat_gpu_name=$value;;
+    compat.gpu.vram) compat_gpu_vram=$value;;
+    compat.memory.bytes) compat_memory_bytes=$value;;
++   compat.hostname) compat_hostname=$value;;
++   compat.power_profiles) compat_power_profiles=$value;;
+   esac
+  done < "$system_prop"
+ fi
+@@ -84,6 +88,17 @@ if [ "$profile" = compat ] && [ -z "${DARLING_SIP_ENFORCE+x}" ]; then
+ fi
+ [ -z "$cpu_brand" ] || export RCLOL_CPU_BRAND="$cpu_brand"
+ case "$memory_bytes" in ''|*[!0-9]*) ;; *) export RCLOL_MEMORY_BYTES="$memory_bytes";; esac
++# kern.hostname (see handle_hostname in patches/xnu.patch). Under compat the profile's
++# name wins; an explicit RCLOL_HOSTNAME always does. profile=host reports the real one.
++guest_hostname=
++case "$profile" in
++ compat) guest_hostname=$compat_hostname;;
++esac
++[ -z "${RCLOL_HOSTNAME:-}" ] || guest_hostname=$RCLOL_HOSTNAME
++[ -z "$guest_hostname" ] || export RCLOL_HOSTNAME="$guest_hostname"
++# net.hadess.PowerProfiles mask; 5 is what a MacBookPro16,1 reports.
++case "$compat_power_profiles" in ''|*[!0-9]*) compat_power_profiles=5;; esac
++[ -n "${RCLOL_HADESS_POWER_PROFILES:-}" ] || export RCLOL_HADESS_POWER_PROFILES="$compat_power_profiles"
+ export RCLOL_GPU_NAME="$gpu_name"
+ export RCLOL_GPU_VRAM_MB="$gpu_vram"
+ # True when the host has a DRM card and every card is NVIDIA (vendor 0x10de), so not on
+diff --git a/tools/system.prop b/tools/system.prop
+index 154ebe7..cf8a424 100644
+--- a/tools/system.prop
++++ b/tools/system.prop
+@@ -35,3 +35,11 @@ compat.cpu.brand=Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+ compat.gpu.name=mac
+ compat.gpu.vram=4096
+ compat.memory.bytes=17179869184
++
++# Host name the guest reports for kern.hostname (empty = the host's own). A real
++# Mac's name is user-set and never a Linux box's; Riot's mvg.framework calls
++# gethostname, so set this to something plausible for the model.
++compat.hostname=MacBook-Pro
++# net.hadess.PowerProfiles capability mask (bit 0 LowPowerCapable, bit 2
++# HighPowerCapable). 5 is what a MacBookPro16,1 reports; leave empty to use 5.
++compat.power_profiles=5
+diff --git a/upstream/manifest.json b/upstream/manifest.json
+index 900a5f5..0cf7f0f 100644
+--- a/upstream/manifest.json
++++ b/upstream/manifest.json
+@@ -360,7 +360,7 @@
+       "revision": "fa29287aa2f0115271e091f1031f53c9e024005d",
+       "repository": "https://github.com/darlinghq/darling-xnu.git",
+       "patch": "patches/xnu.patch",
+-      "modified_files": 114,
++      "modified_files": 115,
+       "new_files": [
+         "darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h",
+         "darling/src/libsystem_kernel/emulation/include/common/private_mutex.h",
+-- 
+2.56.1
+
