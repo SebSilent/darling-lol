@@ -39,21 +39,13 @@ rm -f "$HOME/.darling/.init.pid"
 echo 10000 > "$HOME/.darling/private/tmp/metal-wait-spin-us" 2>/dev/null ||
 	echo "warning: could not write metal-wait-spin-us"
 
-# THE CRASH FIX. Riot's 16.24 bundles the Krisp noise-cancellation SDK, whose
-# Intel MKL cannot initialise under Darling (no xgetbv/XSAVE reporting), and Krisp
-# continues after that failure and corrupts memory: "Intel MKL ERROR: CPU 0 is not
-# supported" then mutex lock failed (SIGABRT) or SIGSEGV, with the crash frames
-# resolving to libkrisp-audio-sdk.9.16.0.dylib. Disabling noise suppression stops
-# Krisp loading at all. Same as unticking Noise Suppression in the client's Voice
-# settings; re-asserted here because the client rewrites this file.
-prefs="$HOME/.darling/Applications/League of Legends.app/Contents/LoL/Config/LCULocalPreferences.yaml"
-if [ -f "$prefs" ] && grep -q 'noiseSuppressionEnabled: true' "$prefs"; then
-	sed -i 's/^\( *noiseSuppressionEnabled: \)true/\1false/' "$prefs"
-	echo "noise suppression disabled (Krisp crash workaround)"
-fi
-
-# No MKL variables here: MKL_ENABLE_INSTRUCTIONS and MKL_DEBUG_CPU_TYPE were
-# tested and changed nothing, because the MKL failure is inside the Krisp
-# noise-cancellation SDK and the real fix is not loading Krisp at all
-# (noiseSuppressionEnabled: false in the client's LCULocalPreferences.yaml).
+# The Krisp crash is handled by the loader, not here: main carries PR #448, where
+# the runner sets RCLOL_DENY_IMAGES=libkrisp-audio-sdk on AMD hosts under
+# profile=compat and dyld refuses the load, so MKL never runs and the client takes
+# its normal absent-SDK path. Noise suppression stays whatever the user set and is
+# simply inert, which is why this script no longer edits LCULocalPreferences.yaml.
+#
+# MKL_ENABLE_INSTRUCTIONS and MKL_DEBUG_CPU_TYPE are deliberately absent: both were
+# tested and changed nothing, because the failure is MKL rejecting the contradicted
+# CPU identity rather than choosing a code path.
 exec env DISPLAY="${DISPLAY:-:0}" sh scripts/run.sh
