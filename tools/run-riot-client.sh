@@ -359,6 +359,25 @@ case "$guest_home" in
  "$prefix"/*) guest_path=/${guest_home#"$prefix"/} ;;
  *) echo "RIOT_GUEST_HOME must be inside DPREFIX" >&2; exit 1 ;;
 esac
+# One line naming the desktop session, so a launch log carries it without being
+# asked for. The clients and the game reach the host through Xwayland unless
+# RCLOL_WAYLAND=1 moves the client windows to the compositor, so a Wayland
+# session without an X11 display cannot show them. GNOME is named because its
+# window entries (scripts/create-shortcuts.sh) and the Mutter limits below apply
+# to it only.
+session_desktop=${XDG_CURRENT_DESKTOP:-unknown}
+session_type=${XDG_SESSION_TYPE:-unknown}
+echo "session: $session_desktop ($session_type)" >&2
+if [ "$session_type" = wayland ] && [ -z "${DISPLAY:-}" ] && [ "${RCLOL_WAYLAND:-0}" != 1 ]; then
+ echo "WARNING: Wayland session without DISPLAY: the Riot Client and the League client need Xwayland, which GNOME starts by default. Start it, or set RCLOL_WAYLAND=1 for the experimental native Wayland client windows (see docs/SETUP.md)." >&2
+fi
+case "$session_desktop" in
+ *GNOME*|*gnome*)
+  if [ "${RCLOL_WAYLAND:-0}" = 1 ]; then
+   echo "session: on GNOME a client window cannot take focus without recent user input, and Mutter offers no tearing control, so \"VSync off\" does not reach native Wayland windows. RCLOL_WAYLAND=game keeps the clients on Xwayland." >&2
+  fi
+  ;;
+esac
 # Experimental native Wayland, off by default. RCLOL_WAYLAND=1 covers the game window and the
 # League client and Riot Client windows (scope all); RCLOL_WAYLAND=game covers the game window
 # only (scope game), and the clients stay on Xwayland. The game process loads
@@ -378,11 +397,12 @@ case "$wayland_mode" in
  *) echo "wayland: RCLOL_WAYLAND=$wayland_mode is not 0, 1 or game; treating it as 0" >&2; wayland_mode=0 ;;
 esac
 # Only the values below reach the guest; an inherited value must not survive a launch without them.
-unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE
+unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE RCLOL_WAYLAND_WINDOW_LOCK
 wayland_socket=
 wayland_library=
 wayland_token=
 wayland_scope=
+wayland_window_lock=
 if [ "$wayland_mode" != 0 ]; then
  wayland_path=$(wayland_socket_path "${WAYLAND_DISPLAY:-}" "${XDG_RUNTIME_DIR:-}")
  if [ -S "$wayland_path" ]; then
@@ -393,12 +413,18 @@ if [ "$wayland_mode" != 0 ]; then
   if [ "$wayland_mode" = 1 ]; then
    wayland_scope=all
    echo "wayland: experimental native Wayland for the game and client windows (socket $wayland_path)" >&2
-   # The supervisor finds client windows through X11 _NET_CLIENT_LIST, where Wayland windows never appear,
-   # so its window idle stop would end the session about a minute after launch.
-   if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
-    echo "wayland: the client-window idle stop cannot see Wayland windows; it is off for this session" >&2
+   # Wayland windows never appear in X11 _NET_CLIENT_LIST, where the supervisor looks for client windows.
+   # The Wayland shim holds a shared flock on this file while its process has a window, and the supervisor
+   # reads that from /proc/locks; without it the session would outlive a closed client until a manual
+   # `darling shutdown` (#436). $$ becomes the supervisor, which removes the file when the session ends.
+   wayland_window_lock="${XDG_RUNTIME_DIR:-}/darling-lol-wayland-windows-$$.lock"
+   if [ -z "${XDG_RUNTIME_DIR:-}" ] || ! (umask 077; : >"$wayland_window_lock") 2>/dev/null; then
+    wayland_window_lock=
+    if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
+     echo "wayland: no window lock file in XDG_RUNTIME_DIR; the client-window idle stop is off for this session" >&2
+    fi
+    RCLOL_STOP_AFTER_CLIENT_SECONDS=0
    fi
-   RCLOL_STOP_AFTER_CLIENT_SECONDS=0
   else
    wayland_scope=game
    echo "wayland: experimental native Wayland for the game window (socket $wayland_path)" >&2
@@ -639,7 +665,8 @@ fi
 
 exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   --darling "${darling_bin:-darling}" --runtime-at-start "$runtime_at_start" \
-  --guest-log "$prefix_dir$guest_path/Library/Logs/Riot Games/Riot Client" -- \
+  --guest-log "$prefix_dir$guest_path/Library/Logs/Riot Games/Riot Client" \
+  ${wayland_window_lock:+--wayland-window-lock "$wayland_window_lock"} -- \
   python3 "$runner_dir/exec-guest.py" env -u ELECTRON_RUN_AS_NODE -u DYLD_INSERT_LIBRARIES \
   -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH EGL_PLATFORM=x11 \
   MAC_CHROMIUM_TMPDIR="${MAC_CHROMIUM_TMPDIR:-/private/tmp}" \
@@ -653,6 +680,7 @@ exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   ${wayland_socket:+RCLOL_WAYLAND_SCOPE="$wayland_scope"} \
   ${wayland_socket:+DARLING_WAYLAND_LIBRARY="$wayland_library"} \
   ${wayland_token:+RCLOL_WAYLAND_ACTIVATION_TOKEN="$wayland_token"} \
+  ${wayland_window_lock:+RCLOL_WAYLAND_WINDOW_LOCK="$wayland_window_lock"} \
   "$darling_bin" "$A" --region="${RCLOL_REGION:-@REGION@}" --locale="${RCLOL_LOCALE:-@LOCALE@}" \
     "$@" \
     --log-dir="$guest_path/Library/Logs/Riot Games/Riot Client"
